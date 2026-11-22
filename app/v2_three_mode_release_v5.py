@@ -120,12 +120,18 @@ def release_buy_collateral_v5(conn, *, reservation_id, reason, idempotency_key,
         history=conn.execute('select role,balance_before,delta,balance_after from v4_history_event where operation_id=? order by event_seq',(op,)).fetchall()
         expected=[('ORDER_AVAILABLE',available,amount,available+amount),('ORDER_LOCKED',locked,-amount,locked-amount)]
         if [tuple(row) for row in history]!=expected: _error('history_invalid')
+        buckets=conn.execute('''select b.kind,b.account_id,b.generation_id from v4_history_event e
+            join v4_history_bucket b on b.bucket_id=e.bucket_id where e.operation_id=? order by e.event_seq''',(op,)).fetchall()
+        if [tuple(row) for row in buckets]!=[('POINT_AVAILABLE',reservation['account_id'],generation),('POINT_LOCKED',reservation['account_id'],generation)]: _error('history_invalid')
+        live=conn.execute('select available_micro,locked_micro from point_accounts where account_id=?',(reservation['account_id'],)).fetchone()
+        if live is None or tuple(live)!=(available+amount,locked-amount): _error('history_invalid')
         evidence=conn.execute('select event_seq,generation_id,operation_id,bucket_id,role,balance_before,delta,balance_after from v4_history_event where operation_id=? order by event_seq',(op,)).fetchall()
         manifest_data={'format':'v5_release_manifest_v1','operation_id':op,'source':dict(event),
                        'reservation':dict(current),'history':[dict(row) for row in evidence]}
         manifest=hashlib.sha256(json.dumps(manifest_data,sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()).hexdigest()
         conn.execute('insert into v4_history_finalized(operation_id,manifest_sha256) values (?,?)',(op,manifest))
         if conn.execute('select manifest_sha256 from v4_history_finalized where operation_id=?',(op,)).fetchone()[0]!=manifest: _error('history_invalid')
+        if conn.execute("select count(*) from v4_history_operation o join v4_history_finalized f on f.operation_id=o.operation_id where o.source_type='order_collateral_event' and o.collateral_id=?",(event_id,)).fetchone()[0]!=1: _error('history_invalid')
         if conn.execute('delete from v4_history_context where operation_id=? and used=1',(op,)).rowcount!=1: _error('history_invalid')
         try: validate_v5_schema(conn)
         except (sqlite3.Error,ValueError): _error('schema_invalid')
