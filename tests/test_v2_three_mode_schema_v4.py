@@ -122,6 +122,26 @@ def test_draft_blocks_unrecorded_point_mutations(db):
     validate_v4_schema(db)
 
 
+def test_other_four_buckets_remain_denied(db):
+    db.execute('DROP TRIGGER v4_draft_point_accounts_no_insert')
+    db.execute("insert into point_accounts(account_id,engine_key,owner_type,owner_id,created_at,updated_at) values ('a','collateralized_clob_v2','participant','a','x','x')")
+    db.execute(TRIGGERS['v4_draft_point_accounts_no_insert'])
+    db.execute("insert into collateral_markets(market_id,engine_key,status,point_scale,created_at,updated_at) values ('m','collateralized_clob_v2','open',10000,'x','x')")
+    for table in ('outcome_positions','market_reserves'):
+        db.execute('DROP TRIGGER v4_draft_'+table+'_no_insert')
+    db.execute("insert into outcome_positions(account_id,market_id,outcome,updated_at) values ('a','m','YES','x')")
+    db.execute("insert into market_reserves(market_id,updated_at) values ('m','x')")
+    for table in ('outcome_positions','market_reserves'):
+        db.execute(TRIGGERS['v4_draft_'+table+'_no_insert'])
+    for sql in ("update outcome_positions set available_shares=1 where account_id='a'",
+                "update outcome_positions set locked_shares=1 where account_id='a'",
+                "update market_reserves set reserve_micro=10000,net_complete_sets=1 where market_id='m'",
+                "delete from market_reserves where market_id='m'"):
+        with pytest.raises(sqlite3.IntegrityError,match='v4 history capture unavailable'):
+            db.execute(sql)
+    validate_v4_schema(db)
+
+
 @pytest.mark.parametrize('event_type,reason,payload', [
     ('reserve',None,{'operation':'order_collateral_reserve','participant_id':'p','market_id':'m','side':'BUY','outcome':'YES','quantity':2,'limit_price_micro':5000}),
     ('release','cancelled',{'operation':'order_collateral_cancel','participant_id':'p','reservation_id':1}),
