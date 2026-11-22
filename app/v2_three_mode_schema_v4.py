@@ -103,6 +103,53 @@ def validate_buy_reservation_source(conn: sqlite3.Connection, source_id: int) ->
         raise ValueError('invalid_source') from exc
 
 
+def validate_buy_release_candidate(conn: sqlite3.Connection, reservation_id: int, *,
+                                   reason: str, participant_id: str | None = None,
+                                   admin_authorized: bool = False) -> None:
+    """Check a fully unconsumed BUY reservation without changing database state.
+
+    For a rejection, ``admin_authorized`` is an assertion made by a trusted
+    caller, not authentication. This check neither releases collateral nor
+    implements replay, event capture, audit creation or finalization.
+    """
+    if not conn.in_transaction or conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
+        raise ValueError('transaction_or_foreign_keys_required')
+    if conn.row_factory is not sqlite3.Row or type(reservation_id) is not int or reservation_id <= 0:
+        raise ValueError('invalid_reservation')
+    if reason == 'cancelled':
+        if not isinstance(participant_id,str) or not participant_id:
+            raise ValueError('reservation_not_owned')
+    elif reason == 'rejected':
+        if admin_authorized is not True or participant_id is not None:
+            raise ValueError('admin_authorization_required')
+    else:
+        raise ValueError('invalid_release_reason')
+    row = conn.execute('SELECT * FROM order_collateral_reservations WHERE id=?',(reservation_id,)).fetchone()
+    if row is None:
+        raise ValueError('invalid_reservation')
+    if reason == 'cancelled' and participant_id != row['participant_id']:
+        raise ValueError('reservation_not_owned')
+    if (row['engine_key'] != 'collateralized_clob_v2' or row['side'] != 'BUY'
+            or row['collateral_type'] != 'point' or row['contract_version'] != 1
+            or row['status'] != 'reserved' or row['release_reason'] is not None
+            or row['released_at'] is not None or row['consumed_at'] is not None
+            or any(type(row[k]) is not int for k in ('quantity','limit_price_micro','collateral_amount','remaining_collateral','consumed_collateral','released_collateral'))
+            or not 1 <= row['limit_price_micro'] <= 10000 or row['quantity'] <= 0
+            or not 0 < row['collateral_amount'] <= 9223372036854775807
+            or row['quantity'] * row['limit_price_micro'] != row['collateral_amount']
+            or row['remaining_collateral'] != row['collateral_amount']
+            or row['consumed_collateral'] != 0 or row['released_collateral'] != 0):
+        raise ValueError('invalid_reservation')
+    account=conn.execute('SELECT engine_key,owner_type,owner_id,available_micro,locked_micro FROM point_accounts WHERE account_id=?',(row['account_id'],)).fetchone()
+    market=conn.execute('SELECT engine_key FROM collateral_markets WHERE market_id=?',(row['market_id'],)).fetchone()
+    if (account is None or tuple(account[:3]) != ('collateralized_clob_v2','participant',row['participant_id'])
+            or market is None or market[0] != row['engine_key']
+            or type(account['available_micro']) is not int or type(account['locked_micro']) is not int
+            or account['available_micro'] < 0 or account['locked_micro'] < row['collateral_amount']
+            or account['available_micro'] > 9223372036854775807-row['collateral_amount']):
+        raise ValueError('invalid_reservation')
+
+
 def capture_buy_reservation(conn: sqlite3.Connection, source_id: int, generation_id: str) -> str:
     """Capture a validated BUY reserve in the caller's write transaction.
 

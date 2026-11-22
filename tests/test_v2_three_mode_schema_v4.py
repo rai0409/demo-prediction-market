@@ -234,6 +234,21 @@ def test_buy_source_validation_in_transaction(db,commit_capture):
     assert [tuple(row) for row in db.execute('select role,balance_before,delta,balance_after from v4_history_event where operation_id=? order by event_seq',(op,))] == [('ORDER_AVAILABLE',10000,-5000,5000),('ORDER_LOCKED',0,5000,5000)]
     assert tuple(db.execute("select available_micro,locked_micro from point_accounts where account_id='a'").fetchone()) == (5000,5000)
     assert db.execute('select count(*) from v4_history_context').fetchone()[0]==0
+    from app.v2_three_mode_schema_v4 import validate_buy_release_candidate
+    changes=db.total_changes
+    validate_buy_release_candidate(db,1,reason='cancelled',participant_id='p')
+    validate_buy_release_candidate(db,1,reason='rejected',admin_authorized=True)
+    assert db.total_changes == changes
+    with pytest.raises(ValueError,match='reservation_not_owned'):
+        validate_buy_release_candidate(db,1,reason='cancelled',participant_id='other')
+    with pytest.raises(ValueError,match='admin_authorization_required'):
+        validate_buy_release_candidate(db,1,reason='rejected')
+    db.execute('SAVEPOINT released_candidate')
+    db.execute("update order_collateral_reservations set status='released',release_reason='cancelled',released_at='x',remaining_collateral=0,released_collateral=5000 where id=1")
+    with pytest.raises(ValueError,match='invalid_reservation'):
+        validate_buy_release_candidate(db,1,reason='cancelled',participant_id='p')
+    db.execute('ROLLBACK TO released_candidate')
+    db.execute('RELEASE released_candidate')
     with pytest.raises(sqlite3.IntegrityError):
         capture_buy_reservation(db,1,'g')
     if commit_capture:
