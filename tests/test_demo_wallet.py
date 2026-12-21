@@ -7,7 +7,7 @@ def test_api_demo_wallet_returns_balance_ledger_summary(client):
     payload = response.json()
     assert payload["balance"] == INITIAL_DEMO_POINTS
     assert "ledger" in payload
-    assert "audit_events" in payload
+    assert set(payload) == {"user_id", "balance", "ledger", "summary"}
     assert payload["summary"]["ledger_count"] >= 1
 
 
@@ -117,3 +117,106 @@ def test_demo_wallet_page_renders(client):
     assert "初期状態に戻す" in html
     assert "デモポイント履歴" in html
     assert "非換金" in html
+
+
+def test_t04_wallet_isolates_both_participants(client, db_conn, sample_markets):
+    from app.storage import insert_audit_event
+
+    stakes = {"wallet-alpha": 100, "wallet-bravo": 200}
+    for user, stake in stakes.items():
+        response = client.post(
+            "/api/demo/predict",
+            headers={"x-demo-user": user},
+            json={"market_id": sample_markets[0]["market_id"], "outcome": "YES", "stake": stake},
+        )
+        assert response.status_code == 200
+        insert_audit_event(db_conn, event_type="wallet_test", user_id=user, note=f"private-{user}")
+        db_conn.commit()
+
+    for user, stake in stakes.items():
+        headers = {"x-demo-user": user}
+        other = next(name for name in stakes if name != user)
+        wallet = client.get("/api/demo/wallet", headers=headers)
+        page = client.get("/demo-wallet", headers=headers)
+        positions = client.get("/api/demo/positions", headers=headers)
+        assert wallet.status_code == page.status_code == positions.status_code == 200
+        for response in (wallet, page, positions):
+            assert other not in response.text
+            assert f"private-{user}" not in response.text
+        payload = wallet.json()
+        assert payload["user_id"] == user
+        assert payload["balance"] == INITIAL_DEMO_POINTS - stake
+        assert payload["ledger"] == list_ledger(db_conn, user)
+        assert payload["summary"]["total_used_for_demo_participation"] == stake
+        assert [row["stake"] for row in positions.json()["positions"]] == [stake]
+
+
+def test_t04_wallet_does_not_read_or_pass_audit_events(client, db_conn, monkeypatch):
+    import app.main as main
+
+    contexts = []
+    original = main.template_context
+
+    def capture(*args, **kwargs):
+        context = original(*args, **kwargs)
+        contexts.append(context)
+        return context
+
+    monkeypatch.setattr(main, "template_context", capture)
+    statements = []
+    db_conn.set_trace_callback(statements.append)
+    try:
+        for path in ("/api/demo/wallet", "/demo-wallet"):
+            assert client.get(path).status_code == 200
+    finally:
+        db_conn.set_trace_callback(None)
+    assert contexts and all("audit_events" not in ctx for ctx in contexts)
+    assert not any("demo_audit_events" in sql.lower() for sql in statements)
+
+
+def test_t04_wallet_rejects_missing_and_revoked_sessions(client, db_conn, monkeypatch):
+    from dataclasses import replace
+
+    import app.main as main
+    from app.storage import (
+        create_user_account, create_user_session, ensure_demo_user,
+        insert_audit_event, revoke_user_session,
+    )
+
+    monkeypatch.setattr(main, "settings", replace(main.settings, production=True))
+    ensure_demo_user(db_conn, "wallet-owner")
+    account = create_user_account(
+        db_conn, email="wallet@example.test", password="local test password", participant_id="wallet-owner",
+    )
+    _, token = create_user_session(db_conn, user_id=account["id"], ttl_seconds=3600)
+    insert_audit_event(db_conn, event_type="wallet_test", user_id="wallet-owner", note="private-note")
+    db_conn.commit()
+
+    def assert_rejected():
+        for path in ("/api/demo/wallet", "/demo-wallet"):
+            response = client.get(path, headers={"x-demo-user": "wallet-owner"})
+            assert response.status_code == 401
+            assert "private-note" not in response.text
+            assert "wallet-owner" not in response.text
+
+    assert_rejected()
+    client.cookies[main.auth_session_cookie_name()] = token
+    assert client.get("/api/demo/wallet").status_code == 200
+    assert revoke_user_session(db_conn, token)
+    db_conn.commit()
+    assert_rejected()
+
+
+def test_t04_admin_audit_stays_protected_and_verified(client, db_conn):
+    from app.storage import insert_audit_event, verify_audit_chain
+
+    insert_audit_event(db_conn, event_type="wallet_test", user_id="wallet-owner", note="private-note")
+    db_conn.commit()
+    for path in ("/admin/audit", "/admin/audit.csv"):
+        denied = client.get(path)
+        assert denied.status_code == 403
+        assert "private-note" not in denied.text
+        allowed = client.get(path, headers={"x-demo-admin-token": "test-admin"})
+        assert allowed.status_code == 200
+        assert "private-note" in allowed.text
+    assert verify_audit_chain(db_conn)["integrity_status"] == "verified"

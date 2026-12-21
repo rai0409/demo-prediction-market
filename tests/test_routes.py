@@ -511,6 +511,7 @@ def test_api_realtime_status_renders_json(client):
     assert payload["rest_only_count"] >= 1
 
 
+@pytest.mark.parametrize("db_conn", ["empty_catalog"], indirect=True)
 def test_api_markets_include_all_returns_hidden_markets(client, db_conn, sample_markets):
     closed = dict(sample_markets[0])
     closed["market_id"] = "route-closed-market"
@@ -635,6 +636,7 @@ def test_post_demo_predict_replays_after_close_and_conflicts_remain_409(client, 
     )
     closed_market = dict(sample_markets[0], closed=True)
     store_markets(db_conn, [closed_market])
+    db_conn.commit()  # Finish the fixture transaction before the next HTTP request.
 
     replay = client.post("/api/demo/predict", json={**payload, "stake": "50.0"})
     assert replay.status_code == 200

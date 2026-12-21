@@ -28,30 +28,33 @@ from app.storage import latest_realtime_status, list_latest_realtime_updates
 
 def refresh_markets_with_result(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
     if settings.live:
-        live_result = fetch_live_markets(limit=settings.limit)
-        if live_result.normalized_count > 0:
-            replace_markets(conn, live_result.markets)
-            return live_result.as_dict()
+        live = fetch_live_markets(limit=settings.limit)
+        if live.ok and live.normalized_count > 0 and live.markets:
+            result = live
+            conflicts = replace_markets(conn, live.markets, expected_source="polymarket")
+        else:
+            status = "live_empty_sample_fallback" if live.ok or live.status == "live_empty" else "live_failed_sample_fallback"
+            result = sample_fetch_result(
+                limit=settings.limit, status=status, live_enabled=True,
+                error=live.error or "live fetch returned no displayable markets",
+            )
+            result.http_status = live.http_status
+            result.url = live.url
+            result.fallback_used = True
+            write_status_file(result, live_enabled=True)
+            # Seed only a genuinely empty DB, under the same lock as the inserts.
+            conflicts = replace_markets(conn, result.markets, expected_source="sample", seed_only=True)
+    else:
+        result = sample_fetch_result(limit=settings.limit, status="sample_fallback", live_enabled=False)
+        conflicts = replace_markets(conn, result.markets, expected_source="sample")
 
-        fallback_status = (
-            "live_empty_sample_fallback" if live_result.status == "live_empty" else "live_failed_sample_fallback"
-        )
-        sample_result = sample_fetch_result(
-            limit=settings.limit,
-            status=fallback_status,
-            error=live_result.error or "live fetch returned no displayable markets",
-            live_enabled=True,
-        )
-        sample_result.http_status = live_result.http_status
-        sample_result.url = live_result.url
-        sample_result.fallback_used = True
-        write_status_file(sample_result, live_enabled=True)
-        replace_markets(conn, sample_result.markets)
-        return sample_result.as_dict()
-
-    sample_result = sample_fetch_result(limit=settings.limit, status="sample_fallback", live_enabled=False)
-    replace_markets(conn, sample_result.markets)
-    return sample_result.as_dict()
+    # Serve the committed catalog, including protected and temporarily omitted rows.
+    response = result.as_dict()
+    response["markets"] = list_markets(conn)
+    if conflicts:
+        response.update(status="partial_success" if len(conflicts) < len(result.markets) else "market_id_conflict",
+                        error="market_id_conflict")
+    return response
 
 
 def refresh_markets(conn: sqlite3.Connection, settings: Settings) -> list[dict]:

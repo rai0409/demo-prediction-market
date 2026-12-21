@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 
 from app.market_display import classify_market_for_display
-from app.storage import insert_realtime_update
+from app.storage import MARKET_FEEDS, get_market, insert_realtime_update, market_transaction
 
 PUBLIC_MARKET_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 
@@ -92,7 +92,7 @@ def extract_asset_ids_from_market(market: dict[str, Any]) -> list[str]:
 
 
 def select_ws_markets(markets: list[dict[str, Any]], top_n: int) -> list[dict[str, Any]]:
-    with_assets = [market for market in markets if extract_asset_ids_from_market(market)]
+    with_assets = [market for market in markets if market.get("source") in MARKET_FEEDS and extract_asset_ids_from_market(market)]
 
     def sort_key(market: dict[str, Any]) -> tuple[int, float, float]:
         classification = classify_market_for_display(market)
@@ -178,17 +178,26 @@ def map_asset_to_market(markets: list[dict[str, Any]], asset_id: str | None) -> 
 
 def apply_ws_events_to_storage(conn: sqlite3.Connection, markets: list[dict[str, Any]], events: list[dict[str, Any]]) -> int:
     inserted = 0
-    with conn:
+    with market_transaction(conn, write=True):
         for event in events:
             update = dict(event)
-            update["market_id"] = map_asset_to_market(markets, event.get("asset_id") or event.get("winning_asset_id"))
+            asset = event.get("asset_id") or event.get("winning_asset_id")
+            key = map_asset_to_market(markets, asset)
+            current = get_market(conn, key) if key else None
+            if not current or current.get("source") not in MARKET_FEEDS:
+                continue
+            if not any(m.get("market_id") == key and m.get("source") == current["source"] for m in markets):
+                continue
+            if str(asset) not in extract_asset_ids_from_market(current):
+                continue
+            update["market_id"] = key
             insert_realtime_update(conn, update)
             inserted += 1
     return inserted
 
 
 async def run_market_ws_once(conn: sqlite3.Connection, markets: list[dict[str, Any]], *, top_n: int = 10, timeout: float = 30.0) -> int:
-    selected = select_ws_markets(markets, top_n)
+    selected = select_ws_markets([m for m in markets if m.get("source") == "polymarket"], top_n)
     asset_ids = [asset_id for market in selected for asset_id in extract_asset_ids_from_market(market)]
     if not asset_ids:
         return 0
@@ -201,5 +210,5 @@ async def run_market_ws_once(conn: sqlite3.Connection, markets: list[dict[str, A
     async with websockets.connect(PUBLIC_MARKET_WS_URL, ping_interval=10, open_timeout=10) as websocket:
         await websocket.send(json.dumps(build_market_subscription(asset_ids)))
         message = await asyncio.wait_for(websocket.recv(), timeout=timeout)
-        inserted += apply_ws_events_to_storage(conn, markets, parse_ws_event(message))
+        inserted += apply_ws_events_to_storage(conn, selected, parse_ws_event(message))
     return inserted

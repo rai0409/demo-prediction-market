@@ -13,7 +13,6 @@ from app.storage import (
     insert_audit_event,
     insert_ledger_entry,
     ledger_summary,
-    list_audit_events,
     list_ledger,
 )
 
@@ -39,7 +38,6 @@ def wallet_snapshot(conn: sqlite3.Connection, user_id: str = DEMO_USER_ID) -> di
         "user_id": user_id,
         "balance": get_balance(conn, user_id),
         "ledger": list_ledger(conn, user_id),
-        "audit_events": list_audit_events(conn, limit=100),
         "summary": ledger_summary(conn, user_id),
     }
 

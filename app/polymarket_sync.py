@@ -2,27 +2,18 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
-import hashlib
-import json
 import sqlite3
 from time import monotonic
 from typing import Any, Callable
 
 from app.config import Settings
 from app.polymarket_gamma import FetchResult, fetch_live_markets, utc_now_iso
-from app.storage import record_market_sync_run
+from app.storage import import_market, market_transaction, record_market_sync_run, validate_market_record
 from app.sync_lock import try_sync_lock
 
 
 PROVIDER = "polymarket_public_market_data_api"
 MAX_SYNC_LIMIT = 50
-
-
-def _market_hash(market: dict[str, Any]) -> str:
-    """Hash normalized source fields without volatile retrieval metadata."""
-    stable = {key: value for key, value in market.items() if key not in {"fetched_at", "data_source_status"}}
-    serialized = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def _safe_error_code(result: FetchResult) -> str:
@@ -65,7 +56,8 @@ def _finish(summary: dict[str, Any], started: float) -> dict[str, Any]:
 
 def _record_failure(conn: sqlite3.Connection, summary: dict[str, Any]) -> dict[str, Any]:
     try:
-        record_market_sync_run(conn, summary)
+        with market_transaction(conn, write=True):
+            record_market_sync_run(conn, summary, commit=False)
     except sqlite3.Error:
         # The primary failure must remain safe even when diagnostic persistence is unavailable.
         summary["error_counts"] = {**summary["error_counts"], "storage_error": 1}
@@ -117,86 +109,64 @@ def _sync_polymarket_markets(
 
     summary["retrieved_at"] = result.attempted_at or summary["retrieved_at"]
     summary["received"] = max(0, int(result.raw_count))
-    if not result.ok or result.normalized_count <= 0:
+    if not result.ok or result.normalized_count <= 0 or not result.markets:
         error_code = _safe_error_code(result) if not result.ok else "empty_response"
         summary.update(status=error_code, error_code=error_code, failed=1, error_counts={error_code: 1})
         _finish(summary, started)
         return _record_failure(conn, summary) if not dry_run else summary
 
-    valid_markets: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
+    by_id: dict[str, dict[str, Any]] = {}
+    conflicting: set[str] = set()
     errors: Counter[str] = Counter()
     for market in result.markets:
-        market_id = str(market.get("market_id") or "").strip() if isinstance(market, dict) else ""
-        if not market_id:
+        try:
+            validate_market_record(market, expected_source="polymarket")
+        except (TypeError, ValueError):
             errors["invalid_record"] += 1
             continue
-        if market_id in seen_ids:
-            summary["skipped"] += 1
+        key = market["market_id"]
+        if key in by_id:
             errors["duplicate_market_id"] += 1
+            if market != by_id[key]:
+                conflicting.add(key)
             continue
-        seen_ids.add(market_id)
-        valid_markets.append(market)
+        by_id[key] = market
 
+    # Identical repeats contribute one observation. Drop all ambiguous versions.
+    if conflicting:
+        errors["duplicate_market_id"] += len(conflicting)
+    summary["skipped"] = errors["duplicate_market_id"]
+    valid_markets = [m for key, m in by_id.items() if key not in conflicting]
     summary["valid"] = len(valid_markets)
-    summary["failed"] = sum(errors.values())
-    summary["error_counts"] = dict(sorted(errors.items()))
     summary["closed"] = sum(1 for market in valid_markets if market.get("closed"))
     summary["resolved"] = sum(1 for market in valid_markets if market.get("resolved"))
 
     try:
-        existing_rows = conn.execute("select market_id, payload from markets where market_id in (%s)" % ", ".join("?" for _ in valid_markets), [market["market_id"] for market in valid_markets]).fetchall() if valid_markets else []
-        existing = {str(row["market_id"]): json.loads(row["payload"]) for row in existing_rows}
-        plans: list[tuple[str, dict[str, Any]]] = []
-        for market in valid_markets:
-            old_market = existing.get(market["market_id"])
-            if old_market is None:
-                summary["inserted"] += 1
-                summary["source_changed"] += 1
-                plans.append(("insert", market))
-            elif _market_hash(old_market) == _market_hash(market):
-                summary["unchanged"] += 1
-                summary["source_unchanged"] += 1
-            else:
-                summary["updated"] += 1
-                summary["source_changed"] += 1
-                plans.append(("update", market))
-    except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
-        summary.update(status="storage_error", error_code="storage_error", failed=summary["failed"] + 1)
-        summary["error_counts"] = {**summary["error_counts"], "storage_error": 1}
-        _finish(summary, started)
-        return _record_failure(conn, summary) if not dry_run else summary
-
-    if dry_run:
-        summary["status"] = "dry_run"
-        _finish(summary, started)
-        return summary
-
-    summary["status"] = "partial_success" if summary["failed"] else "success"
-    summary["last_sync_success_at"] = summary["retrieved_at"]
-    try:
-        with conn:
-            for operation, market in plans:
-                payload = json.dumps(market, ensure_ascii=False)
-                if operation == "insert":
-                    conn.execute(
-                        "insert into markets(market_id, payload, updated_at) values (?, ?, ?)",
-                        (market["market_id"], payload, market["fetched_at"]),
-                    )
+        with market_transaction(conn, write=not dry_run):
+            for market in valid_markets:
+                action = import_market(conn, market, dry_run=dry_run)
+                if action == "market_id_conflict":
+                    summary["skipped"] += 1
+                    errors[action] += 1
                 else:
-                    conn.execute(
-                        "update markets set payload = ?, updated_at = ? where market_id = ?",
-                        (payload, market["fetched_at"], market["market_id"]),
-                    )
-                conn.execute(
-                    "insert into market_snapshots(market_id, payload, fetched_at) values (?, ?, ?)",
-                    (market["market_id"], payload, market["fetched_at"]),
-                )
-            record_market_sync_run(conn, summary, commit=False)
-    except sqlite3.Error:
-        summary.update(status="storage_error", error_code="storage_error", last_sync_success_at=None, failed=summary["failed"] + 1)
-        summary["error_counts"] = {**summary["error_counts"], "storage_error": 1}
-        _finish(summary, started)
-        return summary
-
+                    summary[action] += 1
+            summary["source_changed"] = summary["inserted"] + summary["updated"]
+            summary["source_unchanged"] = summary["unchanged"]
+            summary["failed"] = sum(errors.values())
+            summary["error_counts"] = dict(sorted(errors.items()))
+            if dry_run:
+                summary["status"] = "dry_run"
+            else:
+                if summary["source_changed"] or summary["unchanged"]:
+                    summary["status"] = "partial_success" if errors else "success"
+                    summary["last_sync_success_at"] = summary["retrieved_at"]
+                else:
+                    code = "market_id_conflict" if valid_markets else "invalid_response"
+                    summary.update(status=code, error_code=code)
+                record_market_sync_run(conn, summary, commit=False)
+    except (sqlite3.Error, TypeError, ValueError):
+        errors["storage_error"] += 1
+        summary.update(status="storage_error", error_code="storage_error", last_sync_success_at=None,
+                       inserted=0, updated=0, source_changed=0, failed=sum(errors.values()),
+                       error_counts=dict(errors))
     return _finish(summary, started)
