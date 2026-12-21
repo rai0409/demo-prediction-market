@@ -14,10 +14,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  full-pytest:
-    name: full-pytest
+  pytest-plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      collection: ${{ steps.plan.outputs.collection }}
     steps:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -34,8 +36,56 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
-      - name: Run full test suite
-        run: python -m pytest -q
+      - name: Plan all collected test IDs
+        id: plan
+        run: python -m scripts.ci_suite plan
+
+  pytest-group:
+    needs: pytest-plan
+    name: pytest-${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.pytest-plan.outputs.matrix) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Verify collection and run every assigned test
+        env:
+          EXPECTED_COLLECTION: ${{ needs.pytest-plan.outputs.collection }}
+          GROUP: ${{ matrix.group }}
+        run: python -m scripts.ci_suite "$GROUP"
+
+  # Keep the existing required check. A failed or skipped dependency must not
+  # turn this check into a successful skip.
+  full-pytest:
+    name: full-pytest
+    needs: [pytest-plan, pytest-group]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the plan and every matrix job
+        env:
+          PLAN: ${{ needs.pytest-plan.result }}
+          GROUPS_RESULT: ${{ needs.pytest-group.result }}
+        run: |
+          test "$PLAN" = success
+          test "$GROUPS_RESULT" = success
 
   focused-collateral-ledger:
     name: focused-collateral-ledger

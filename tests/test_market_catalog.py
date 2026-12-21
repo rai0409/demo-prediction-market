@@ -1,6 +1,8 @@
 from pathlib import Path
 import re
 
+import pytest
+
 from app.storage import list_market_catalog, replace_markets
 
 
@@ -76,6 +78,7 @@ def test_market_catalog_search_is_escaped_and_sql_safe(client, db_conn, sample_m
     assert "&lt;img" in response.text
 
 
+@pytest.mark.parametrize("db_conn", ["empty_catalog"], indirect=True)
 def test_market_catalog_sorts_with_sql_allowlists(db_conn, sample_markets):
     replace_markets(db_conn, _catalog_markets(sample_markets, 3))
     desc = list_market_catalog(db_conn, "", "active", "volume_24h", "desc", 10, 0)["markets"]
@@ -94,6 +97,7 @@ def test_market_catalog_sorts_with_sql_allowlists(db_conn, sample_markets):
     assert [market["volume_24hr"] for market in fallback] == [2.0, 1.0, 0.0]
 
 
+@pytest.mark.parametrize("db_conn", ["empty_catalog"], indirect=True)
 def test_market_catalog_paginates_and_preserves_filters(client, db_conn, sample_markets):
     replace_markets(db_conn, _catalog_markets(sample_markets, 25))
     first_page = client.get("/markets?q=Catalog&sort=liquidity&order=desc&page_size=10&page=1&lang=ja")

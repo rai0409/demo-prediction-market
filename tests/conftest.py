@@ -22,10 +22,11 @@ def sample_markets():
 
 
 @pytest.fixture()
-def db_conn(sample_markets):
+def db_conn(sample_markets, request):
     conn = connect(":memory:")
     init_db(conn)
-    store_markets(conn, sample_markets)
+    if getattr(request, 'param', None) != 'empty_catalog':
+        store_markets(conn, sample_markets)
     yield conn
     conn.close()
 

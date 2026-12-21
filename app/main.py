@@ -1096,7 +1096,6 @@ async def demo_wallet_page(request: Request, conn: sqlite3.Connection = Depends(
             conn,
             user_id,
             ledger=snapshot["ledger"],
-            audit_events=snapshot["audit_events"],
             wallet_summary=snapshot["summary"],
         ),
     )

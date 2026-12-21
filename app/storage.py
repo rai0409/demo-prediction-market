@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import base64
 import hmac
@@ -1385,25 +1386,159 @@ def update_user_last_login(conn: sqlite3.Connection, user_id: str) -> None:
     conn.execute("update user_accounts set last_login_at = ?, updated_at = ? where id = ?", (now, now, user_id))
 
 
-def store_markets(conn: sqlite3.Connection, markets: list[dict[str, Any]]) -> None:
+MARKET_FEEDS = ("polymarket", "sample")
+
+
+@contextmanager
+def market_transaction(conn: sqlite3.Connection, *, write: bool):
+    """Lock before reading current ownership. Never commit the caller's work."""
+    nested = conn.in_transaction
+    if nested:
+        conn.execute("savepoint market_batch")
+    else:
+        conn.execute("begin immediate" if write else "begin")
+    try:
+        yield
+        if nested:
+            conn.execute("release market_batch")
+        else:
+            conn.commit()
+    except BaseException:
+        if nested and conn.in_transaction:
+            conn.execute("rollback to market_batch")
+            conn.execute("release market_batch")
+        elif not nested:
+            conn.rollback()
+        raise
+
+
+def validate_market_record(market: dict[str, Any], *, expected_source: str | None = None) -> None:
+    if not isinstance(market, dict):
+        raise ValueError("invalid market")
+    for field in ("market_id", "question", "fetched_at", "data_source_status"):
+        if not isinstance(market.get(field), str) or not market[field].strip():
+            raise ValueError(f"invalid market {field}")
+    key = market["market_id"]
+    if key.strip() != key or "\x00" in key:
+        raise ValueError("invalid market_id")
+    if expected_source is not None and market.get("source") != expected_source:
+        raise ValueError("unexpected market source")
+    if market.get("source") == "polymarket" and market.get("external_market_id", key) != key:
+        raise ValueError("inconsistent external market ID")
+    if not isinstance(market.get("outcomes"), list) or not market["outcomes"]:
+        raise ValueError("invalid outcomes")
+    if not isinstance(market.get("probabilities"), dict) or not market["probabilities"]:
+        raise ValueError("invalid probabilities")
+    if market.get("source") == "polymarket":
+        if datetime.fromisoformat(market["fetched_at"]).tzinfo is None:
+            raise ValueError("missing observation timezone")
+        if not all(isinstance(market.get(k), bool) for k in ("active", "closed")):
+            raise ValueError("invalid market state")
+        for label in market["outcomes"]:
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError("invalid outcome")
+            price = market["probabilities"].get(label)
+            if type(price) not in (int, float) or not 0 <= price <= 1:
+                raise ValueError("invalid outcome price")
+    json.dumps(market, allow_nan=False)
+
+
+def _has_market_history(conn: sqlite3.Connection, key: str) -> bool:
+    # Older refreshes could delete a market while leaving its references behind.
+    # An import must not silently assign that identity to an unrelated feed.
+    return conn.execute("""
+        select 1 from market_snapshots where market_id=:key
+        union all select 1 from simulated_orders where market_id=:key
+        union all select 1 from simulated_positions where market_id=:key
+        union all select 1 from demo_settlements where market_id=:key
+        union all select 1 from demo_point_ledger where market_id=:key
+        union all select 1 from collateral_markets where market_id=:key
+        union all select 1 from market_realtime_updates where market_id=:key
+        union all select 1 from market_translations where market_id=:key
+        limit 1
+    """, {"key": key}).fetchone() is not None
+
+
+def _observation(record: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in record.items() if k not in ("fetched_at", "data_source_status")}
+
+
+def import_market(conn: sqlite3.Connection, market: dict[str, Any], *, dry_run: bool = False) -> str:
+    """Apply one validated record in the caller's batch. The incumbent keeps its ID."""
+    if not conn.in_transaction:
+        raise RuntimeError("market transaction required")
+    key, source = market["market_id"], market.get("source")
+    row = conn.execute("select payload, updated_at from markets where market_id=?", (key,)).fetchone()
+    if row is None and source in MARKET_FEEDS and _has_market_history(conn, key):
+        return "market_id_conflict"
+    if row is not None:
+        old = json.loads(row[0])
+        if (source not in MARKET_FEEDS or old.get("source") != source
+                or old.get("market_id") != key
+                or old.get("external_market_id", key) != key
+                or market.get("external_market_id", key) != key):
+            return "market_id_conflict"
+        # An earlier HTTP request may finish after a later one. Keep the high-water
+        # mark even when two observations had identical price data.
+        if source == "polymarket":
+            incoming = datetime.fromisoformat(market["fetched_at"])
+            try:
+                previous = datetime.fromisoformat(row[1])
+            except (ValueError, TypeError):
+                return "market_id_conflict"
+            if previous.tzinfo is None:
+                return "market_id_conflict"
+            if incoming < previous:
+                return "unchanged"
+
+        # A retry can have a new retrieval timestamp without a new observation.
+        if _observation(old) == _observation(market):
+            if source == "polymarket" and incoming > previous and not dry_run:
+                conn.execute("update markets set updated_at=? where market_id=?", (market["fetched_at"], key))
+            return "unchanged"
+
+    action = "inserted" if row is None else "updated"
+    if dry_run:
+        return action
+    payload = json.dumps(market, ensure_ascii=False, allow_nan=False)
+    if row is None:
+        conn.execute("insert into markets(market_id,payload,updated_at) values (?,?,?)",
+                     (key, payload, market["fetched_at"]))
+    else:
+        conn.execute("update markets set payload=?,updated_at=? where market_id=?",
+                     (payload, market["fetched_at"], key))
+    conn.execute("insert into market_snapshots(market_id,payload,fetched_at) values (?,?,?)",
+                 (key, payload, market["fetched_at"]))
+    return action
+
+
+def store_markets(conn: sqlite3.Connection, markets: list[dict[str, Any]], *,
+                  expected_source: str | None = None, seed_only: bool = False) -> list[str]:
+    """Keep absent markets and references. Return IDs rejected due to ownership conflicts."""
+    unique = {}
     for market in markets:
-        payload = json.dumps(market, ensure_ascii=False)
-        conn.execute(
-            "insert into markets(market_id, payload, updated_at) values (?, ?, ?) "
-            "on conflict(market_id) do update set payload = excluded.payload, updated_at = excluded.updated_at",
-            (market["market_id"], payload, market["fetched_at"]),
-        )
-        conn.execute(
-            "insert into market_snapshots(market_id, payload, fetched_at) values (?, ?, ?)",
-            (market["market_id"], payload, market["fetched_at"]),
-        )
-    status = markets[0]["data_source_status"] if markets else "empty"
-    fetched_at = markets[0]["fetched_at"] if markets else ""
-    conn.execute(
-        "insert into fetch_runs(fetched_at, status, market_count) values (?, ?, ?)",
-        (fetched_at, status, len(markets)),
-    )
-    conn.commit()
+        validate_market_record(market, expected_source=expected_source)
+        key = market["market_id"]
+        if key in unique and unique[key] != market:
+            raise ValueError("conflicting duplicate market_id")
+        unique[key] = market
+    if not unique:
+        return []
+    with market_transaction(conn, write=True):
+        if seed_only and conn.execute("select 1 from markets limit 1").fetchone():
+            return []
+        conflicts = []
+        accepted = []
+        for key, market in unique.items():
+            if import_market(conn, market) == "market_id_conflict":
+                conflicts.append(key)
+            else:
+                accepted.append(market)
+        if accepted:
+            first = accepted[0]
+            conn.execute("insert into fetch_runs(fetched_at,status,market_count) values (?,?,?)",
+                         (first["fetched_at"], first["data_source_status"], len(accepted)))
+        return conflicts
 
 
 def record_market_sync_run(conn: sqlite3.Connection, summary: dict[str, Any], *, commit: bool = True) -> None:
@@ -1461,10 +1596,12 @@ def get_last_successful_market_sync_run(conn: sqlite3.Connection) -> dict[str, A
     return result
 
 
-def replace_markets(conn: sqlite3.Connection, markets: list[dict[str, Any]]) -> None:
-    conn.execute("delete from markets")
-    conn.commit()
-    store_markets(conn, markets)
+def replace_markets(conn: sqlite3.Connection, markets: list[dict[str, Any]], *,
+                    expected_source: str | None = None, seed_only: bool = False) -> list[str]:
+    """Replace matching feed records only. A limited feed is never a deletion list."""
+    if any(not isinstance(m, dict) or m.get("source") not in MARKET_FEEDS for m in markets):
+        raise ValueError("unexpected market source")
+    return store_markets(conn, markets, expected_source=expected_source, seed_only=seed_only)
 
 
 def list_markets(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1538,11 +1675,12 @@ def list_market_catalog(
         params.extend([like_query, like_query, like_query])
 
     where_sql = f" where {' and '.join(where)}" if where else ""
-    total_count = int(conn.execute(f"select count(*) as count from markets{where_sql}", params).fetchone()["count"])
-    rows = conn.execute(
-        f"select payload from markets{where_sql} order by {sort_sql} {order_sql}, market_id asc limit ? offset ?",
-        [*params, limit, offset],
-    ).fetchall()
+    with market_transaction(conn, write=False):
+        total_count = int(conn.execute(f"select count(*) as count from markets{where_sql}", params).fetchone()["count"])
+        rows = conn.execute(
+            f"select payload from markets{where_sql} order by {sort_sql} {order_sql}, market_id asc limit ? offset ?",
+            [*params, limit, offset],
+        ).fetchall()
     return {
         "markets": [json.loads(row["payload"]) for row in rows],
         "total_count": total_count,
